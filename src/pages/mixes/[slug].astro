@@ -125,6 +125,7 @@ const placed = track.captionLayout === 'mirror' ? mirrorLayout(lines) : lines.ma
 
   <script>
     import { onPage } from '@/lib/page';
+    import { playerAudio } from '@/lib/player-audio';
 
     // Bouton lecture : pilote le lecteur unique du site (mode MIX).
     onPage('#mix-play', (button, { signal }) => {
@@ -312,9 +313,8 @@ const placed = track.captionLayout === 'mirror' ? mirrorLayout(lines) : lines.ma
     // Œuvre du labo : seul l'engine de la recette est chargé.
     onPage('#lab-stage', async (stage, { signal }) => {
       const { mountRecipe } = await import('@/lab/runtime');
-      const audio = document.getElementById('bf-audio') as HTMLAudioElement;
       try {
-        await mountRecipe(stage, JSON.parse(stage.dataset.recipe!), { audio, title: stage.dataset.title || '', signal });
+        await mountRecipe(stage, JSON.parse(stage.dataset.recipe!), { audio: playerAudio, title: stage.dataset.title || '', signal });
       } catch (error) {
         console.error('[bluefish lab] œuvre indisponible', error);
         stage.classList.add('is-broken');

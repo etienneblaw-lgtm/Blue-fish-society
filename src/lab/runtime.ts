@@ -50,7 +50,8 @@ export function hasEngine(id: string) {
 }
 
 interface MountOptions {
-  audio: HTMLAudioElement;
+  /** Lecteur vu par l'œuvre : `paused` et les événements « play » / « pause » (voir src/lib/player-audio.ts). */
+  audio: EventTarget & { readonly paused: boolean };
   title: string;
   signal: AbortSignal;
 }

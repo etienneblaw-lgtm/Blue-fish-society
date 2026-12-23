@@ -59,6 +59,7 @@ const playable = tracks
 
 <script>
   import { nowPlaying, formatClock, type RadioItem } from '@/lib/radio';
+  import { playerAudio } from '@/lib/player-audio';
 
   interface PlayerTrack extends RadioItem {
     slug: string;
@@ -74,7 +75,16 @@ const playable = tracks
   type Prefs = { muted: boolean; volume: number; radioOff: boolean };
 
   const root = document.getElementById('bf-player')!;
-  const audio = document.getElementById('bf-audio') as HTMLAudioElement;
+  // Deux platines : `audio` est celle qu'on entend, l'autre sert à caler le mix suivant de la radio.
+  // À la fin d'un mix on bascule de l'une à l'autre, sans attendre le réseau.
+  let audio = document.getElementById('bf-audio') as HTMLAudioElement;
+  const decks = [audio, new Audio()];
+  const idleDeck = () => decks.find((deck) => deck !== audio)!;
+  function useDeck(deck: HTMLAudioElement) {
+    audio = deck;
+    playerAudio.source = deck;
+  }
+  useDeck(audio);
   const el = {
     mode: document.getElementById('bp-mode')!,
     title: document.getElementById('bp-title')!,
@@ -118,8 +128,10 @@ const playable = tracks
   let loadToken = 0; // un saut différé n'est appliqué que s'il vient du dernier chargement demandé
   let dragRatio: number | null = null; // position affichée pendant qu'on tient le bateau
 
-  audio.volume = Math.min(1, Math.max(0, prefs.volume));
-  audio.muted = prefs.muted;
+  decks.forEach((deck) => {
+    deck.volume = Math.min(1, Math.max(0, prefs.volume));
+    deck.muted = prefs.muted;
+  });
   el.volume.value = String(audio.volume);
 
   // ── Horloge commune ─────────────────────────────────────────────────────────
@@ -154,6 +166,7 @@ const playable = tracks
     current = track;
     const safeStart = Math.max(0, Math.min(startAt, track.durationSec - 0.3));
     const token = ++loadToken;
+    freeDeck(idleDeck()); // un mix calé d'avance n'a plus d'utilité
     if (!sameSource(track)) {
       audio.src = track.src;
       audio.load();
@@ -177,6 +190,53 @@ const playable = tracks
     } catch (error) {
       if ((error as DOMException)?.name === 'NotAllowedError') blocked = true;
       else console.warn('[bluefish] lecture impossible', error);
+    }
+    updateMediaSession();
+    render();
+  }
+
+  // ── Enchaînement des mixes de la radio ──────────────────────────────────────
+  /** Retard toléré sur le direct, en secondes : en dessous, on ne saute pas. */
+  const MAX_LAG = 20;
+  /** Le mix suivant est calé à cette distance de la fin, en secondes. */
+  const CUE_LEAD = 45;
+
+  function freeDeck(deck: HTMLAudioElement) {
+    if (!deck.hasAttribute('src')) return;
+    deck.pause();
+    deck.removeAttribute('src');
+    deck.load(); // coupe le téléchargement en cours
+  }
+
+  /** Charge le début du mix suivant sur la platine d'attente, sans le jouer. */
+  function cueNext(track: PlayerTrack) {
+    const deck = idleDeck();
+    if (deck.getAttribute('src') === track.src || (navigator as any).connection?.saveData) return;
+    deck.preload = 'auto';
+    deck.src = track.src;
+    deck.load();
+  }
+
+  /**
+   * Lance le mix suivant depuis son début. S'il est déjà calé, on bascule sur l'autre platine.
+   * Sinon (pas prêt, ou navigateur qui refuse la seconde platine, ex. iOS) : chargement classique.
+   */
+  async function playNext(track: PlayerTrack) {
+    const next = idleDeck();
+    if (next.getAttribute('src') !== track.src || next.readyState < 3) return loadAndPlay(track, 0);
+    const previous = audio;
+    const token = ++loadToken;
+    useDeck(next);
+    current = track;
+    lastResync = Date.now();
+    try {
+      await next.play();
+      blocked = false;
+      if (previous !== audio) freeDeck(previous);
+    } catch {
+      if (token !== loadToken) return; // la personne a lancé autre chose entre-temps
+      useDeck(previous);
+      return loadAndPlay(track, 0);
     }
     updateMediaSession();
     render();
@@ -235,8 +295,8 @@ const playable = tracks
   }
 
   function toggleMute() {
-    audio.muted = !audio.muted;
-    prefs.muted = audio.muted;
+    prefs.muted = !audio.muted;
+    decks.forEach((deck) => { deck.muted = prefs.muted; });
     savePrefs();
     render();
   }
@@ -302,10 +362,18 @@ const playable = tracks
     if (mode !== 'radio' || audio.paused || blocked || audio.seeking) return;
     const np = nowPlaying(tracks, nowSec());
     if (!np) return;
+    const left = current ? (Number.isFinite(audio.duration) ? audio.duration : current.durationSec) - audio.currentTime : 0;
+    if (current && left < CUE_LEAD) {
+      const next = np.item.id !== current.id ? np.item : nowPlaying(tracks, nowSec() + np.remainingSec + 1)?.item;
+      if (next && next.id !== current.id) cueNext(byId.get(next.id)!);
+    }
     if (!current || np.item.id !== current.id) {
+      // L'écoute a toujours un peu de retard sur la grille : on laisse le mix aller au bout,
+      // l'événement « ended » lance le suivant. Au-delà du retard toléré, on se recale.
+      if (current && left + np.offsetSec < MAX_LAG) return;
       tuneIn();
     } else if (
-      Math.abs(audio.currentTime - np.offsetSec) > 20 &&
+      Math.abs(audio.currentTime - np.offsetSec) > MAX_LAG &&
       audio.readyState >= 3 &&
       Date.now() - lastResync > 60_000
     ) {
@@ -315,22 +383,28 @@ const playable = tracks
   }, 5000);
 
   // ── Événements ──────────────────────────────────────────────────────────────
-  audio.addEventListener('play', render);
-  audio.addEventListener('pause', render);
-  audio.addEventListener('timeupdate', renderProgress);
-  audio.addEventListener('loadedmetadata', renderProgress);
-  audio.addEventListener('ended', () => {
+  // Branchés sur les deux platines, mais seule celle qu'on entend compte.
+  function onDeck(type: string, handler: () => void) {
+    decks.forEach((deck) => deck.addEventListener(type, () => { if (deck === audio) handler(); }));
+  }
+  onDeck('play', () => { render(); playerAudio.dispatchEvent(new Event('play')); });
+  onDeck('pause', () => { render(); playerAudio.dispatchEvent(new Event('pause')); });
+  onDeck('timeupdate', renderProgress);
+  onDeck('loadedmetadata', renderProgress);
+  onDeck('ended', () => {
     // Fin d'un mix ou d'un passage radio : on retombe sur le direct.
     // Le fichier peut finir quelques centièmes avant la durée planifiée : on attend la vraie
     // frontière pour ne pas rejouer la fin du mix qui vient de se terminer.
     const np = nowPlaying(tracks, nowSec());
     if (mode === 'radio' && np && current && np.item.id === current.id && np.remainingSec < 3) {
       window.setTimeout(tuneIn, np.remainingSec * 1000 + 30);
+    } else if (mode === 'radio' && np && np.offsetSec < MAX_LAG) {
+      playNext(byId.get(np.item.id)!); // le mix suivant vient de commencer : on le joue depuis son début
     } else {
       tuneIn();
     }
   });
-  audio.addEventListener('error', () => {
+  onDeck('error', () => {
     console.warn('[bluefish] erreur audio', audio.error);
     // Nouvelle tentative sur le direct après un court délai.
     if (mode === 'radio') window.setTimeout(() => !audio.paused && tuneIn(), 4000);
@@ -340,8 +414,8 @@ const playable = tracks
   el.mute.addEventListener('click', toggleMute);
   el.radio.addEventListener('click', () => tuneIn());
   el.volume.addEventListener('input', () => {
-    audio.volume = Number(el.volume.value);
-    prefs.volume = audio.volume;
+    prefs.volume = Number(el.volume.value);
+    decks.forEach((deck) => { deck.volume = prefs.volume; });
     savePrefs();
   });
   // Barre glissable : on attrape le bateau et on déplace la position du mix.

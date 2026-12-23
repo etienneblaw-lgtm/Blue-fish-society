@@ -7,6 +7,8 @@ Doc complète (décisions, raisons, limites) : `Second Cerveau/2 - Projets/Blue 
 - MP3 320 kbit/s servis depuis Cloudflare R2. Le WAV reste l'original archivé.
 - La radio est calculée sur l'heure (`src/lib/radio.ts`). Même liste + même heure = même mix, même position, pour tous. Aucun serveur de streaming.
 - Un seul lecteur (`src/components/RadioPlayer.astro`), persistant entre les pages grâce à `ClientRouter` et `transition:persist`.
+- Deux platines dans ce lecteur : à 45 s de la fin d'un mix, le suivant est calé sur la seconde, puis on bascule dessus (blanc mesuré : moins de 0,1 s). Si le navigateur refuse la seconde platine, chargement classique.
+- Le mix en cours va toujours au bout et le suivant démarre à 0:00. L'écoute peut donc avoir jusqu'à 20 s de retard sur la grille ; au-delà, elle se recale.
 
 ## Ajouter un mix
 
@@ -34,6 +36,7 @@ Un mix sans `src` ou sans `durationSec` s'affiche dans l'archive mais ne passe p
 - Chaque page avec un `<script>` l'enveloppe dans `onPage('<repère unique>', ...)` (`src/lib/page.ts`). Le repère doit exister sur cette page seulement, sinon l'initialisation se déclenche sur les autres pages.
 - Pas de `window.location.href` pour naviguer entre pages : utiliser `navigate()` de `astro:transitions/client`, sinon le son coupe.
 - Les pages qui doivent rester sans lecteur (sas d'entrée, lab) passent `entry` à `BaseLayout`.
+- Ne jamais viser `#bf-audio` depuis une page : la platine active change. Passer par `window.bfPlayer`, ou par `playerAudio` (`src/lib/player-audio.ts`) pour les œuvres du labo.
 
 ## API du lecteur
 
